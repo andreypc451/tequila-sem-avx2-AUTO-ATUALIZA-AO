@@ -55,11 +55,14 @@ jobs:
     timeout-minutes: 180
     env:
       REF: ${{ needs.check.outputs.ref }}
-    steps:
+      steps:
+      - name: Nao converter quebras de linha
+        shell: bash
+        run: git config --global core.autocrlf false
+
       - uses: actions/checkout@v4
         with:
           path: patchrepo
-
       - name: Baixar o Tequila original
         shell: bash
         run: |
@@ -70,6 +73,7 @@ jobs:
         shell: bash
         working-directory: src
         run: |
+          sed -i 's/\r$//' ../patchrepo/patches/no-avx2.patch
           if ! git apply --whitespace=nowarn ../patchrepo/patches/no-avx2.patch; then
             echo "::error title=Patch não aplicou::O Tequila $REF mexeu em algo que o patch toca. Atualize patches/no-avx2.patch (veja o README)."
             exit 1
