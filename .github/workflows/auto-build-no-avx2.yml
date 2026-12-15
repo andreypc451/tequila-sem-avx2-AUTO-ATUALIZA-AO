@@ -1,0 +1,113 @@
+name: Build sem AVX2 (automático)
+
+on:
+  schedule:
+    - cron: '0 9 * * *'
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'Tag (ou branch) do recompdev/tequila. Vazio = tag mais nova'
+        default: ''
+      force:
+        description: 'Recompilar mesmo que a release já exista'
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+env:
+  UPSTREAM: recompdev/tequila
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      ref: ${{ steps.pick.outputs.ref }}
+      build: ${{ steps.pick.outputs.build }}
+    steps:
+      - id: pick
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IN_REF: ${{ inputs.ref }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          if [ -n "$IN_REF" ]; then
+            REF="$IN_REF"
+          else
+            REF=$(git ls-remote --tags --refs "https://github.com/$UPSTREAM" \
+              | sed 's#.*refs/tags/##' | grep -E '^v[0-9]' | sed 's/-/~/' | sort -V | tail -n1 | sed 's/~/-/')
+          fi
+          [ -n "$REF" ] || { echo "::error::Nenhuma tag encontrada em $UPSTREAM"; exit 1; }
+          BUILD=true
+          if [ "$FORCE" != "true" ] && gh release view "$REF" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            BUILD=false
+            echo "Release $REF já existe neste repositório; nada a fazer."
+          fi
+          echo "ref=$REF"     >> "$GITHUB_OUTPUT"
+          echo "build=$BUILD" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: check
+    if: needs.check.outputs.build == 'true'
+    runs-on: windows-2025
+    timeout-minutes: 180
+    env:
+      REF: ${{ needs.check.outputs.ref }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: patchrepo
+
+      - name: Baixar o Tequila original
+        shell: bash
+        run: |
+          git clone --quiet "https://github.com/$UPSTREAM.git" src
+          git -C src checkout --quiet "$REF"
+
+      - name: Aplicar o patch sem AVX2
+        shell: bash
+        working-directory: src
+        run: |
+          if ! git apply --whitespace=nowarn ../patchrepo/patches/no-avx2.patch; then
+            echo "::error title=Patch não aplicou::O Tequila $REF mexeu em algo que o patch toca. Atualize patches/no-avx2.patch (veja o README)."
+            exit 1
+          fi
+          cp ../patchrepo/scripts/build-no-avx2.ps1 scripts/build-no-avx2.ps1
+          cp ../patchrepo/docs/IVYBRIDGE.md IVYBRIDGE.md
+          grep -q '^allowBuilds:' launcher/pnpm-workspace.yaml || printf 'allowBuilds:\n  esbuild: true\n' >> launcher/pnpm-workspace.yaml
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - run: npm install --global pnpm@11.21.0
+
+      - name: Atualizar Cargo.lock só do workspace (o patch adiciona dependências)
+        shell: bash
+        working-directory: src
+        run: cargo update --workspace
+
+      - name: Compilar
+        working-directory: src
+        shell: pwsh
+        run: ./scripts/build-no-avx2.ps1 -UpdateRepo '${{ github.repository }}'
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tequila-no-avx2-win64-${{ env.REF }}
+          path: |
+            src/dist/tequila-win64.zip
+            src/dist/SHA256SUMS.txt
+
+      - name: Publicar release (só para tags)
+        if: ${{ startsWith(env.REF, 'v') }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete "$REF" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag 2>/dev/null || true
+          gh release create "$REF" src/dist/tequila-win64.zip src/dist/SHA256SUMS.txt \
+            --repo "$GITHUB_REPOSITORY" --target "${GITHUB_SHA}" \
+            --title "Tequila $REF sem AVX2" \
+            --notes "Tequila $REF (recompdev/tequila) com o patch sem AVX2, compilado automaticamente com target-cpu=ivybridge. Não oficial. Depois de extrair, rode scripts\get-runtimes.ps1. Quem já usa pode atualizar pelo botão Update & Restart do launcher."
